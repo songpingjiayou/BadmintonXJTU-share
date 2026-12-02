@@ -7,14 +7,13 @@
 安装 Python 3.10 或更新版本和 Git，在 PowerShell 中运行：
 
 ```powershell
-git clone https://github.com/AbnerWater/BadmintonXJTU.git
-cd BadmintonXJTU
+git clone https://github.com/songpingjiayou/BadmintonXJTU-share.git
+cd BadmintonXJTU-share
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item docs/user_config.example.json docs/user_config.json
 ```
 
-编辑 `docs/user_config.json`，填写自己的 `username`（学校统一身份认证账号）和 `pwd`（密码）。模板默认选择创新港二号巨构（`103`）和 20:00–21:00，不启用邮件通知。`searchPwd` 仅供旧版手动校园卡支付流程使用；每日模式只处理零元场次。当前会话缓存依赖 Windows DPAPI，请在 Windows 下运行。
+本私有仓库已包含实际的 `docs/user_config.json`。如需使用其他账号，编辑其中的 `username`（学校统一身份认证账号）和 `pwd`（密码）；也可复制 `docs/user_config.example.json` 创建自己的配置。模板默认选择创新港二号巨构（`103`）和 20:00–21:00，不启用邮件通知。`searchPwd` 仅供旧版手动校园卡支付流程使用；每日模式只处理零元场次。当前会话缓存依赖 Windows DPAPI，请在 Windows 下运行。
 
 先在可交互终端完成登录验证和只读查询：
 
@@ -32,7 +31,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_daily_task.ps1
 
 此命令先准备登录会话，再注册每日 08:35 启动、08:40 查询和提交的 Windows 任务。电脑需开机、联网并保持该 Windows 用户登录。短信验证码由本人输入；每位使用者都需用自己的账号完成验证。
 
-`docs/user_config.json`、`.local/`、诊断数据和日志仅保存在本地，不随代码上传。不要分享自己的密码、邮箱授权码或会话文件。新用户应复制模板创建配置。
+本私有仓库包含真实账号配置，仅供获准的协作者使用，请保持仓库私有。`.local/` 中绑定当前 Windows 用户的会话、诊断数据、日志及虚拟环境属于本机运行文件，不随项目代码上传；在其他电脑上需重新安装依赖并完成登录验证。
 
 离线测试（不登录、不下单）：
 
@@ -61,7 +60,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_daily_task.ps1
 
 HTTP 200 也可能是学校的 `errorpage.html`。登录阶段遇到此页或 OAuth 返回后场馆身份尚未就绪时，会继续等待到 08:42，并记录 `venue_error_page` 或 `venue_session_pending`；查场阶段遇到此类错误则计入 10 轮上限。页面明确提示限制预约、禁止预约、黑名单等情况，或认证提交后仍停留在 CAS 登录页时，会停止并要求人工核对，不会当成临时错误反复提交密码。
 
-配置位于 `docs/user_config.json`；`venue_id` 为场馆编号，`venue_name` 为场馆名称。当前 `mode=1`、`date` 为空、`priority=["20"]`、`max_bookings=1`。账号密码和邮箱配置保留在本地，请勿提交到公开仓库。
+配置位于 `docs/user_config.json`；`venue_id` 为场馆编号，`venue_name` 为场馆名称。当前 `mode=1`、`date` 为空、`priority=["20"]`、`max_bookings=1`。本私有仓库包含账号密码和邮箱配置，请保持仓库私有。
 
 每日运行使用 `daily_book.py`，Windows 任务名为 `BadmintonXJTU-Daily20`，通过 `run_daily.ps1` 启动。`install_daily_task.ps1` 在真实 Windows 用户下准备登录会话并注册每日任务。第一次运行应在可交互终端中完成所需验证；定时任务不能代替用户完成学校要求的短信验证。
 
@@ -112,7 +111,7 @@ This project can reserve badminton venues in Xingqing Campus of XJTU, and provid
 项目依赖库已打包好，执行`pip3 install -r requirements.txt`可快速添加依赖项
 
 ## 参数设置
-所有参数集成在本地 `docs/user_config.json` 配置文件中，可从[配置模板](docs/user_config.example.json)复制创建，按以下格式填写帐密、查询密码、预约偏好等信息，此部分涉及敏感信息并未上传云端。
+所有参数集成在 `docs/user_config.json` 配置文件中，本私有仓库已包含实际配置。使用其他账号时，可从[配置模板](docs/user_config.example.json)复制创建，按以下格式填写帐密、查询密码、预约偏好等信息。
 
 工作模式
 1. mode = 0 全局扫描  

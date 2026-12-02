@@ -7,7 +7,6 @@ project/main/yzm/imageProcessed/
 test/
 
 note.md
-docs/user_config.json
 *.log
 *.saz
 .env
