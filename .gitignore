@@ -1,9 +1,15 @@
 
 __pycache__/
+.venv/
+diagnostics/
+.local/
 project/main/yzm/imageProcessed/
 test/
 
 note.md
-docs/user_config.json 
+docs/user_config.json
 *.log
-.saz
+*.saz
+.env
+.env.*
+!.env.example

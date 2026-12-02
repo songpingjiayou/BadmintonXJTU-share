@@ -1,59 +1,50 @@
 
-import copy
-import threading
 from time import sleep
 import datetime
-from PlayBadminton import *
+from PlayBadminton import YiDongJiaoDa, bmt_for_thread, query_main, userInfoRead
 import schedule
-import logging
 
 import globalLogger
 
-def MainBook():
-    userInfo = userInfoRead()
-    globalLogger.logger.info("Finish loading user info.")
-
-    mode = userInfo["mode"]       #mode为2还需要在Line38传入指定日期
-    floor = userInfo["floor"]   #一楼'41' 三楼'43'
-    isEmail = userInfo["isEmail"] #是否发送邮件
-    date = userInfo["date"] # 格式为2023-2-19
-    
-    start_time = datetime.datetime.strptime("08:39:00","%H:%M:%S") #08:40:00
-    tz = pytz.timezone('Asia/Shanghai')
-    for i in tz._tzinfos:
-        if i[2] == 'CST':
-            dt = i[0]
-    start_time_tz = (start_time - dt).strftime('%H:%M:%S') 
-    # start_time = (datetime.datetime.now() + datetime.timedelta(seconds=2)).strftime('%H:%M:%S') 
+def MainBook(mfa_method=None):
+    cfg = userInfoRead()
+    cfg['mfa_method'] = mfa_method
+    client = YiDongJiaoDa(cfg['username'], cfg['pwd'], cfg.get('venue_id', cfg['floor']),
+                         cfg.get('date', ''), cfg.get('venue_name', ''))
+    mode = cfg['mode']
+    if mode not in (0, 1, 2):
+        raise ValueError('mode must be 0, 1 or 2')
+    ticket = client.login(mfa_method, input if mfa_method else None)
+    if not isinstance(ticket, str) or not client.authenticated:
+        raise RuntimeError(f'登录失败：{ticket}；未启动预约。')
+    client.search(mode)
+    globalLogger.logger.info('Booking venue: %s (%s)', client.venue_name, client.platid)
     if mode == 1:
-        sub_thread = []
-        ydjd = YiDongJiaoDa(userInfo['username'],userInfo['pwd'],floor);
-        for i in range(0,1):
-            globalLogger.logger.info("Start registering for the thread %s.",2*i+1)
-            sub_thread.append( threading.Thread(target = bmt_for_thread,args=(ydjd,userInfo,mode,str(i)+'-1',isEmail)) )
-            # sub_thread.append( threading.Thread(target = bmt_for_thread,args=(ydjd2,userInfo,mode,str(i)+'-2')) )
-            # sub_thread.append( threading.Thread(target = test) )
-        schedule_break_flag = False
-        def job_that_executes_once():
-            # globalLogger.logger.debug("hello Beijing Time")
-            for i in range(0,1):
-                sub_thread[i].start()
-                sleep(10)   
-            return schedule.CancelJob
-        schedule.every().day.at(start_time_tz).do(job_that_executes_once)
-        while True:
+        release = datetime.datetime.strptime(cfg.get('release_time', '08:40:00'), '%H:%M:%S')
+        login_time = (release - datetime.timedelta(minutes=1)).strftime('%H:%M:%S')
+        job = schedule.every().day.at(login_time, 'Asia/Shanghai').do(
+            bmt_for_thread, client, cfg, mode, '1', cfg['isEmail'])
+        globalLogger.logger.info('Asia/Shanghai login at %s; booking at %s', login_time, cfg.get('release_time', '08:40:00'))
+        while job.last_run is None:
             schedule.run_pending()
             sleep(1)
+        schedule.cancel_job(job)
     else:
-        ydjd = YiDongJiaoDa(userInfo['username'],userInfo['pwd'],floor);
-        ydjd.login()
-        ydjd2 = copy.deepcopy(ydjd)
-        ydjd2.platid = '42'
-        schedule.every(5).seconds.do(bmt_for_thread,ydjd=ydjd,userInfo=userInfo,mode=mode,thread_id = '1-1',isEmail=isEmail)
-        schedule.every(120).seconds.do(bmt_for_thread,ydjd=ydjd2,userInfo=userInfo,mode=mode,thread_id = '1-2,',isEmail =isEmail)
-        while 1:
-            schedule.run_pending()
-            sleep(1)
-if __name__ == "__main__":
-    globalLogger._init()
-    MainBook()
+        while True:
+            if bmt_for_thread(client, cfg, mode, '1', cfg['isEmail']):
+                return
+            sleep(cfg.get('scan_interval', 30))
+
+
+if __name__ == '__main__':
+    import argparse
+    import sys
+    if '--book' in sys.argv:
+        parser = argparse.ArgumentParser(description='Start real booking using the config file')
+        parser.add_argument('--book', action='store_true')
+        parser.add_argument('--mfa', choices=['sms', 'email'], help='学校二次验证方式')
+        args = parser.parse_args()
+        globalLogger._init()
+        MainBook(args.mfa)
+    else:
+        query_main()

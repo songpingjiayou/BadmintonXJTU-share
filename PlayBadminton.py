@@ -7,21 +7,27 @@ import json
 import re
 import smtplib
 import time
-from random import random
 import traceback
 import requests
-import os
 import pytz as pytz
 from yzm.slider_yzm import build_post
 from SpiderAgency import ua_change
-import logging
 import globalLogger
+from pathlib import Path
+from campus_login import login_with_retry as campus_login
+from campus_login import venue_identity
+from session_store import load_session, save_session
 tz = pytz.timezone('Asia/Shanghai') 
 
 def userInfoRead():
-    current_path = os.getcwd()
-    with open(current_path + '/docs/user_config.json','r') as f:
+    with open(Path(__file__).parent / 'docs/user_config.json','r', encoding='utf-8-sig') as f:
       return json.load(f)
+
+
+class TimeoutSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault('timeout', 15)
+        return super().request(method, url, **kwargs)
 
 def email(text:str,info:dict):
     '''使用stmp邮箱服务发送邮件
@@ -52,23 +58,26 @@ def email(text:str,info:dict):
     smtp.quit()
 
 class YiDongJiaoDa(object):
-    def __init__(self,username,passward,PlatFlag:str,date='') -> None:
+    def __init__(self,username,passward,PlatFlag:str,date='',venue_name='') -> None:
         '''
         username:登录平台用户名；passward：登录平台密码
-        PlatFlag: '41' 一楼 '42'三楼
+        PlatFlag: 场馆编号，103 为创新港二号巨构羽毛球场
         date：要预定的日期，格式为2022-06-11
         '''
         self.username = username
         self.passward = passward
-        self.session = requests.session()
+        self.session = TimeoutSession()
         # self.session.keep_alive = False
         self.session.headers['User-Agent'] = ua_change()
         globalLogger.logger.info("Random select UA header:%s",self.session.headers['User-Agent'])
         # print('随机配置UA信息',self.session.headers['User-Agent'])
         #41 一楼 42 三楼
-        self.platid = PlatFlag
+        self.platid = str(PlatFlag)
+        self.venue_name = venue_name or {'41': '兴庆一楼', '42': '兴庆三楼', '103': '创新港二号巨构羽毛球场'}.get(self.platid, self.platid)
+        self.available_dates = []
         self.allplat = {}
-        self.userToken = ''
+        self.slot_snapshot = {}
+        self.authenticated = False
         
         # if date == '':
         #     today = datetime.datetime.today()
@@ -76,172 +85,101 @@ class YiDongJiaoDa(object):
         #     self.date = five_days_after.strftime("%Y-%m-%d")
         # else:
         self.date = date
+        load_session(self.session, self.username)
 
-    def login(self):
+    def login(self, mfa_method=None, code_reader=None, **retry_options):
+        self.authenticated = False
+        self.login_report = {}
         try:
-            url = "http://org.xjtu.edu.cn/openplatform//toon/auth/loginByPwd"
-            data = {
-                "acount":self.username,
-                "pwd":self.passward
-            }
-            headers={
-                "secretKey":"18a9d512c03745a791d92630bc0888f6"
-            }
-            r = self.session.post(url,json=data,headers=headers)
-            data = json.loads(r.text)["data"]
-            userToken = data['userToken']
-            userId = data['memberId']
-            orgId = data['orgId']
-            self.userId = userId
-            self.orgId = orgId
-            self.userToken = userToken
-            url = "http://org.xjtu.edu.cn/openplatform/toon/auth/generateTicket"
-            params = {
-                'personToken':userToken,
-                'empNo':self.username
-            }
-            r = self.session.get(url,params=params,headers=headers)
-            ticket = json.loads(r.text)['data']['ticket']
-
-            return ticket
-        except Exception as e:
-            return e
+            self.userId = campus_login(self.session, self.username, self.passward,
+                                       self.platid, mfa_method, code_reader, report=self.login_report,
+                                       **retry_options)
+            self.authenticated = True
+            save_session(self.session, self.username)
+            return 'authenticated'
+        except Exception as exc:
+            return exc
 
     def login_again(self):
-        """待机时间过长会有一个再次验证的过程"""
-        url = 'http://org.xjtu.edu.cn/openplatform/toon/private/userLoginByToken'
-        data={"userToken":self.userToken}
-        self.session.post(url,json=data)
+        if not self.authenticated:
+            raise RuntimeError('Login required before booking.')
+        return 'authenticated'
 
-        url = "http://org.xjtu.edu.cn/openplatform/toon/auth/generateTicket"
-        params = {
-            'personToken':self.userToken,
-            'empNo':self.username
-        }
-        r = self.session.get(url,params=params,headers={
-                "secretKey":"18a9d512c03745a791d92630bc0888f6"
-            })
-        ticket = json.loads(r.text)['data']['ticket']
-        return ticket
-
-    def search(self,mode):
-        '''
-        mode = 0 全局扫描  mode = 1 单日查询（只查看第五天场地） mode=2 单日查询,指定场地
-        无需登录即可搜索
-        '''
-        #为精简search内容，将查询前的准备放在login中
-        url = "http://org.xjtu.edu.cn/workbench/member/appNew/getOauthCode"
-        params = {
-            "userId":self.userId,
-            "orgId":self.orgId,
-            "appId":'760',
-            "state":'2222',
-            "redirectUri":'http://202.117.17.144:8080/web/index.html?userType=1',
-            "employeeNo":self.username,
-            "personToken":self.userToken
-        }
-        r = self.session.get(url,params=params)
-        # r = self.session.get('http://202.117.17.144/index.html') #http://202.117.17.144/index.html
-        # print("202.117.17.144",r.status_code)
-        if r.status_code==200:
-            t = datetime.datetime.fromtimestamp(int(time.time()), tz).strftime('%Y-%m-%d %H:%M:%S %Z%z')
-
-            globalLogger.logger.info(f"Now time: {t} Searching... ")
-
-        #返回值为html，有可用信息
-        url_BMT1 = 'http://202.117.17.144/product/show.html?id=' +self.platid
-        r = self.session.get(url_BMT1)
-        # globalLogger.logger.debug(f"id={self.platid} {r.status_code}")
-
-        #-----------------------------获取场地信息-------------------------------
-        #五天的全部场地信息，用字典存储
-        AllPlatTable = {}
-        today = datetime.datetime.fromtimestamp(int(time.time()), tz).today()
-
-        start  = 0 if mode == 0 else 4
-        for i in  range(start,5):
-            tomorrow = today + datetime.timedelta(days=i)
-            date = tomorrow.strftime("%Y-%m-%d")
-            if mode == 2:
-                if self.date == '':
-                    globalLogger.logger.error("No special day appointed in mode 2.")
-                    return 
-                else:
-                    date = self.date
-            t =int(round(time.time()*1000))
-            param = {
-                's_date': date,
-                'serviceid': self.platid
-            }
-            url_getokinfo= 'http://202.117.17.144:8080/web/product/findOkArea.html'
-            # http://202.117.17.144/product/findOkArea.html
-            r = self.session.get(url_getokinfo,params=param,allow_redirects=False)
-    
-            content = r.text
-            pattern = r'"id":([0-9]+).*?"sname":"(场地[\d]+).*?"status":([\d]).*?"time_no":"([0-9:-]+).*?"stockid":([0-9:-]+)'
-            plat = re.findall(pattern,content,re.S)
-            PlatTable = []                              #收集某一天的全部空场信息
-            for i in plat:
-                if(i[2]=='1'):
-                    print(i)
-                    PlatTable.append(i)
-            if not PlatTable:
-                globalLogger.logger.info(f"date:{date} No court available.")
-            else:
-                tmp_str = "\n".join([str(x) for x in PlatTable])
-                globalLogger.logger.info(f"date:{date} selectable courts:\n{tmp_str}")
-            AllPlatTable[date] = PlatTable   
-
-        self.allplat = AllPlatTable
-
-    def select(self,priority:list,mode) -> list:
-        '''
-        从已查询列表中按优先级次序选择场地,返回一个场地信息
-        priority:按24h制的小时优先级列表,20表示预约20；00——21:59的场地
-        实例['20','21','19','09','16']
-        '''
-        if mode:
-            if self.platid == '41':
-                plat_num = int(1 + 9*random())
-            else:
-                plat_num = int(1 + 11*random())
-        today = datetime.datetime.fromtimestamp(int(time.time()), tz).today()
-        date_list = []
+    def search(self, mode):
+        """查询场馆页面实际开放的日期和可用场地，不提交订单。"""
+        base = 'http://202.117.17.144:8080/web'
+        page = self.session.get(base + '/product/show.html', params={'id': self.platid})
+        page.raise_for_status()
+        page.encoding = 'utf-8'
+        venue_identity(page)  # HTTP 200 错误页也必须识别，交给早间刷新逻辑处理。
+        self.available_dates = sorted(set(re.findall(r'data-date="(\d{4}-\d{2}-\d{2})"', page.text)))
+        if not self.available_dates:
+            raise RuntimeError('场馆页面没有返回可预约日期，请检查场馆编号或接口。')
         if mode == 0:
-            for i in  range(0,5):
-                date = (today + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-                date_list.append(date)
+            dates = self.available_dates
         elif mode == 1:
-            date =   (today + datetime.timedelta(days=4)).strftime("%Y-%m-%d")
-            date_list.append(date)
+            dates = [self.available_dates[-1]]
         elif mode == 2:
-            date = self.date
-            date_list.append(date)
-        
-        for i,date in enumerate(date_list):
-            DayPlatTable =self.allplat[date]
-            for stime in priority:
-                for plat in DayPlatTable:
-                    if mode:
-                        # if(plat[3][0:2] == time):
-                        if(plat[3][0:2] == stime and plat[1] == '场地'+str(plat_num)):
-                            res= list(plat)
-                            res.append(date)
-                            return res
-                    else:
-                        if(plat[3][0:2] == stime):
-                            res= list(plat)
-                            res.append(date)
-                            return res
+            if self.date not in self.available_dates:
+                raise ValueError(f'日期 {self.date} 不在可预约范围：{self.available_dates}')
+            dates = [self.date]
+        else:
+            raise ValueError('mode 必须为 0、1 或 2')
+        return self._query_dates(dates)
+
+    def search_date(self, date):
+        """直接查询指定日期库存，只发一次请求，不读取日期页面。"""
+        date = datetime.date.fromisoformat(date).isoformat()
+        return self._query_dates([date])
+
+    def _query_dates(self, dates):
+        base = 'http://202.117.17.144:8080/web'
+        self.allplat = {}
+        self.slot_snapshot = {}
+        for date in dates:
+            response = self.session.get(base + '/product/findOkArea.html',
+                                        params={'s_date': date, 'serviceid': self.platid},
+                                        allow_redirects=False)
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload.get('object')
+            if not isinstance(rows, list):
+                raise RuntimeError('接口未返回场地列表，请检查登录状态或接口。')
+            courts = []
+            received_at = time.monotonic()
+            for row in rows:
+                stock = row.get('stock') or {}
+                if str(stock.get('serviceid')) != self.platid:
+                    raise RuntimeError('接口返回其他场馆的数据，已停止处理。')
+                if stock.get('s_date') is not None and stock['s_date'] != date:
+                    raise RuntimeError('接口返回其他日期的数据，已停止处理。')
+                if str(row.get('status')) == '1':
+                    self.slot_snapshot[(date, str(row['id']))] = {
+                        'venue_id': self.platid, 'status': '1', 'price': stock.get('price'),
+                        'received_at': received_at,
+                    }
+                    courts.append((str(row['id']), row['sname'], '1',
+                                   stock['time_no'], str(row['stockid'])))
+            self.allplat[date] = courts
+            globalLogger.logger.info('%s %s: %s available slots', self.venue_name, date, len(courts))
+        return self.allplat
+
+    def select(self, priority: list, mode) -> list:
+        """按时段优先级从实际可用场地中选择。"""
+        for date, courts in self.allplat.items():
+            for hour in priority:
+                for court in courts:
+                    if court[3].split(':', 1)[0].zfill(2) == str(hour).zfill(2):
+                        return list(court) + [date]
         return []
-        
+
     def book(self,isEmail:bool, selectplat, InfoList:list = [],thread_id=''):
         '''
         isEmail 是否发送邮件
         selectplat 选择的场地
         InfoList 为邮箱配置的端口密码等
         '''
-        # print("正在预定,请稍后…………")
+        self.last_booking_response = None
         if not selectplat:
             globalLogger.logger.info("No courts meet the requirement.")
             return 0,'null','null'
@@ -249,14 +187,19 @@ class YiDongJiaoDa(object):
         # self.login_again()
         for i in range(0,10):
 
+            attempt_started = time.monotonic()
+
             # get figure
             url_yzm ="http://202.117.17.144:8080/gen"
             r = self.session.get(url_yzm)
+            r.raise_for_status()
             response_json = r.json()
+            captcha_received = time.monotonic()
+            globalLogger.logger.info('Booking timing: captcha_fetch=%.3fs attempt=%s',
+                                     captcha_received - attempt_started, i + 1)
             start_idx = len("data:image/jpeg;base64,")
             backgroundImage = response_json["captcha"]["backgroundImage"][start_idx:]
             bgImg = base64.b64decode(backgroundImage)
-            str = time.asctime()
             with open("yzm/img/bgImg.png",'wb') as f:
                 f.write(bgImg)
             start_idx = len("data:image/png;base64,")
@@ -274,6 +217,8 @@ class YiDongJiaoDa(object):
             # show_shape = bg_shape
             # k = 1
             _yzm = build_post(show_shape,(round(slider_shape[0]*k),show_shape[1]),k)
+            captcha_prepared = time.monotonic()
+            globalLogger.logger.info('Booking timing: captcha_prepare=%.3fs', captcha_prepared - captcha_received)
             id = response_json["id"]
             yzm = json.dumps(_yzm) + f"synjones{id}synjoneshttp://202.117.17.144:8071"
             url_tobook = 'http://202.117.17.144:8080/web/order/tobook.html'
@@ -287,28 +232,42 @@ class YiDongJiaoDa(object):
                 "yzm":yzm,
                 "json":'true'
             }
+            submit_started = time.monotonic()
             r = self.session.post(url_tobook,data=data,allow_redirects=False)
-            globalLogger.logger.debug(r.text)
-            if r.status_code == '404':
-                globalLogger.logger.error('404 error')
-            msg = json.loads(r.text)['message']
-            if 'message' not in r.text:
-                globalLogger.logger.info("r.text")
-                assert json.loads(r.text)['message'] , "请求有误，msg字段未知"
+            globalLogger.logger.info('Booking timing: submit_response=%.3fs HTTP=%s attempt_total=%.3fs',
+                                     time.monotonic() - submit_started, r.status_code,
+                                     time.monotonic() - attempt_started)
+            r.raise_for_status()
+            payload = r.json()
+            if not isinstance(payload, dict):
+                self.last_booking_response = {'result': 'invalid_shape', 'message': '预约接口未返回 JSON 对象'}
+                raise RuntimeError('预约接口响应格式异常，请先核对订单。')
+            msg = payload.get('message') or ''
+            safe_message = msg if isinstance(msg, str) else '非文本业务提示'
+            for secret in (self.username, self.passward):
+                if secret:
+                    safe_message = safe_message.replace(secret, '[redacted]')
+            result_code = payload.get('result')
+            self.last_booking_response = {
+                'result': str(result_code)[:64] if isinstance(result_code, (str, int, float, bool)) else None,
+                'message': safe_message[:500],
+            }
+            globalLogger.logger.info('Booking server result: %s', self.last_booking_response)
+            obj = payload.get('object') or {}
+            orderId = obj.get('orderid') or (obj.get('order') or {}).get('orderid')
             if msg == '验证码有误！':
                 globalLogger.logger.info("Retry slider auth code recognition.")
                 continue
                 
             elif msg == "USERNOTLOGINYET":
-                self.login()
+                raise RuntimeError('场馆登录已过期，已停止预约，请重新验证登录。')
             elif "已过有效期" in msg:
                 globalLogger.logger.error("Auth code is out of validity.")
                 pass
-            elif msg == '未支付':
-                orderId = json.loads(r.text)['object']['order']['orderid']
+            elif orderId:
                 globalLogger.logger.info("Successful for reservation.")
                 if isEmail and InfoList:
-                    platName = '  一楼  'if(self.platid =='41')else'  三楼 '
+                    platName = '  ' + self.venue_name + '  '
                     email_inf = '您的羽毛球场预约小助手已为您预约成功了\n场地信息:\n'+ \
                         selectplat[-1] + platName +selectplat[1] + '  ' + selectplat[3]
                     email(email_inf,InfoList[0])
@@ -316,7 +275,10 @@ class YiDongJiaoDa(object):
                 
                 return 1,orderId,selectplat[3][:2]     #True success
             else:
-                pass
+                if str(payload.get('result')) != '0':
+                    raise RuntimeError('预约响应未明确确认是否创建订单，请先在 App 中核对。')
+                globalLogger.logger.info('场馆明确拒绝本次预约：%s', safe_message[:500])
+                return 0,'null','null'
         return 0,'null','null'
 
         # orderid = re.findall(r'"orderid":"([\d]*?)"',r.text)[0]
@@ -370,23 +332,22 @@ def bmt_for_thread(ydjd:YiDongJiaoDa, userInfo,mode,thread_id,isEmail):
     mode：0表示检漏模式；1表示定时抢场地模式
     '''
     if mode == 1:
-        ydjd.login()
+        method = userInfo.get('mfa_method')
+        ticket = ydjd.login(method, input if method else None)
+        if not isinstance(ticket, str) or not ydjd.authenticated:
+            globalLogger.logger.error("登录失败，未启动预约：%s", ticket)
+            return
         now_time = datetime.datetime.fromtimestamp(int(time.time()), tz)
         globalLogger.logger.info(f"登录后的时间：{now_time}")
-        today = now_time.today()
-        # thread 控制在8：39传入，因此无需判断targetday
-        # if int(now_time.hour) >= 8:
-        #     target_day = today + datetime.timedelta(days=1)
-        # else:
-        target_day = today
-        target_time = datetime.datetime(target_day.year,target_day.month,target_day.day,8,40,0,0,now_time.tzinfo)
+        hour, minute, second = map(int, userInfo.get('release_time', '08:40:00').split(':'))
+        target_time = now_time.replace(hour=hour, minute=minute, second=second, microsecond=0)
         globalLogger.logger.info(f"目标时间：{target_time}")
-        seconds = (target_time - now_time).seconds
+        seconds = max(0, (target_time - now_time).total_seconds())
         globalLogger.logger.info(f"休眠时间：{seconds}s")
         time.sleep(seconds)
         circulation_num = 5
         plat_booked_num = 0
-        while (circulation_num>0 and plat_booked_num<=2 ):
+        while (circulation_num>0 and plat_booked_num < int(userInfo.get("max_bookings", 2)) ):
             try:
                 ydjd.search(mode)
                 selectplat = ydjd.select(userInfo['priority'],mode)
@@ -396,7 +357,7 @@ def bmt_for_thread(ydjd:YiDongJiaoDa, userInfo,mode,thread_id,isEmail):
                     status,id,sTime = ydjd.book(isEmail,selectplat,userInfo['emailConfig'],thread_id)
                     if status == 1:
                         plat_booked_num += 1
-                        userInfo['priority'].remove(sTime)
+                        userInfo['priority'][:] = [h for h in userInfo['priority'] if str(h).zfill(2) != sTime]
                         ydjd.buy(id,userInfo['searchPwd'])
             except Exception as e:
                 globalLogger.logger.error(e)
@@ -411,11 +372,11 @@ def bmt_for_thread(ydjd:YiDongJiaoDa, userInfo,mode,thread_id,isEmail):
             selectplat = ydjd.select(userInfo['priority'],mode)
             globalLogger.logger.info("选择的场地是：" + str(selectplat))
             if selectplat:
-                status,id,_a = ydjd.book(True,selectplat,userInfo['emailConfig'])
+                status,id,_a = ydjd.book(isEmail,selectplat,userInfo['emailConfig'])
                 if status == 1:
                     confirm = input("Input OK to buy: ")
                     if confirm == "OK":
-                        ydjd.buy(id)
+                        ydjd.buy(id,userInfo['searchPwd'])
                         exit(0)
                         return True
         except Exception as e:
@@ -425,34 +386,35 @@ def bmt_for_thread(ydjd:YiDongJiaoDa, userInfo,mode,thread_id,isEmail):
         #     print(e)
         return False
 
-if __name__ == '__main__':
-    ### 以下程序仅用来debug，真正的入口在thread程序里
+def query_main():
+    import argparse
+    parser = argparse.ArgumentParser(description='只查询场地，不下单、不支付、不发邮件')
+    parser.add_argument('--query', action='store_true', help='查询模式（默认）')
+    parser.add_argument('--login', action='store_true', help='额外验证配置中的登录凭据')
+    parser.add_argument('--mfa', choices=['sms', 'email'], help='学校二次验证方式')
+    parser.add_argument('--date', help='指定查询日期，YYYY-MM-DD')
+    args = parser.parse_args()
+    if args.mfa and not args.login:
+        parser.error('--mfa 需要同时使用 --login')
     globalLogger._init()
-    userInfo = userInfoRead()
-    userInfo['priority'].remove("19")
-    pass
-    ydjd = YiDongJiaoDa(userInfo['username'],userInfo['pwd'],'41')
+    cfg = userInfoRead()
+    client = YiDongJiaoDa(cfg['username'], cfg['pwd'], cfg.get('venue_id', cfg['floor']),
+                         args.date or cfg.get('date', ''), cfg.get('venue_name', ''))
+    if args.login:
+        ticket = client.login(args.mfa, input if args.mfa else None)
+        if not isinstance(ticket, str) or not client.authenticated:
+            raise RuntimeError(f'登录失败：{ticket}；未执行预约。')
+        print('登录验证成功')
+    client.search(2 if client.date else 0)
+    print('场馆:', client.venue_name, '编号:', client.platid)
+    print('可预约日期:', ', '.join(client.available_dates))
+    for date, courts in client.allplat.items():
+        print(date, '可用场次:', len(courts))
+        for court in courts:
+            print(' ', court[1], court[3])
+    print('按当前时段偏好选择:', client.select(cfg['priority'], 0) or '暂无匹配场地')
+    print('只读查询完成，未提交预约或支付。')
 
-    mode = 0
-    ticket = ydjd.login()
-    # print('ticket:',ticket)
-    if type(ticket) is not str:
-        exit(-1)
 
-    # ydjd.search(mode)
-    # selectplat = ydjd.select(userInfo['priority'],mode)
-    # print(selectplat)
-    # id = ydjd.book(True,selectplat,userInfo['emailConfig'])
-
-    ydjd.platid = '41'
-    ydjd.search(mode)
-    selectplat = ydjd.select(userInfo['priority'],mode)
-    print(selectplat)
-    id = ydjd.book(True,selectplat,userInfo['emailConfig'])
-    
-
-    # if id != 'null':
-    #     ydjd.buy(id,userInfo['searchPwd'])
-
-    
-   
+if __name__ == '__main__':
+    query_main()
