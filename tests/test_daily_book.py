@@ -44,6 +44,30 @@ class DailyBookTests(unittest.TestCase):
         self.client.search.assert_not_called()
         self.assertEqual(json.loads(self.state.read_text(encoding='utf-8'))['status'], 'confirmed')
 
+    @patch('daily_book.finish_order', return_value='confirmed')
+    @patch('daily_book.assert_free_slot', return_value=True)
+    @patch('daily_book.matching_order', return_value=None)
+    def test_20_hour_variants_are_preferred_over_later_fallback(self, *_):
+        for slot in ('20:00-21:00', '20:01-21:00'):
+            for fallback_enabled in (True, False):
+                with self.subTest(slot=slot, fallback_enabled=fallback_enabled):
+                    self.state.unlink(missing_ok=True)
+                    self.client.book.reset_mock()
+                    self.client.book.return_value = (1, 'order-id', '20')
+                    self.client.allplat = {'2026-11-20': [
+                        ('later', 'Court 6', '1', '21:01-22:00', '4'),
+                        ('wanted', 'Court 5', '1', slot, '3'),
+                        ('earlier', 'Court 6', '1', '19:01-20:00', '2'),
+                    ]}
+                    result = daily_book.run(self.client, {'fallback_any_time': fallback_enabled},
+                                            now=self.now, state_path=self.state)
+                    self.assertEqual(result, 'confirmed')
+                    self.client.book.assert_called_once_with(
+                        False, ['wanted', 'Court 5', '1', slot, '3', '2026-11-20'], [])
+                    state = json.loads(self.state.read_text(encoding='utf-8'))
+                    self.assertFalse(state['fallback'])
+                    self.assertEqual(state['time'], slot)
+
     @patch('daily_book.matching_order', return_value=None)
     def test_target_date_handles_month_year_leap_day_and_beijing_timezone(self, _):
         cases = [

@@ -36,7 +36,8 @@ def write_state(path=STATE_FILE, **data):
 
 
 def target_matches(court):
-    return court[3] == '20:00-21:00'
+    # 场馆接口也会将 20 点场标为 20:01 开始，仍按首选时段处理。
+    return court[3] in ('20:00-21:00', '20:01-21:00')
 
 
 def court_number_priority(court):
