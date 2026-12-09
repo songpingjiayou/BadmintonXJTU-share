@@ -93,6 +93,59 @@ class VenueQueryTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.client.search_date('2026-11-30')
 
+    def metadata(self):
+        for row in self.rows:
+            row['stock'].update(s_date='2026-11-19', time_no='19:01-20:00', price=0)
+        self.client.session.get.side_effect = [self.availability]
+        return self.client.prepare_booking_candidates('2026-11-19', '19:01-20:00')
+
+    def test_preparation_reads_identifiers_for_available_and_booked_courts(self):
+        candidates = self.metadata()
+        self.assertEqual([court[2] for court in candidates], ['1', '2'])
+        self.assertEqual(self.client.session.get.call_count, 1)
+        self.client.session.post.assert_not_called()
+
+    def test_preparation_ignores_price_even_when_missing_or_invalid(self):
+        for values in ({}, {'price': None}, {'price': 5}, {'price': 'unexpected'}):
+            with self.subTest(values=values):
+                for row in self.rows:
+                    row['stock'] = {'serviceid': '103', 's_date': '2026-11-19',
+                                    'time_no': '19:01-20:00', **values}
+                self.client.session.get.side_effect = [self.availability]
+                candidates = self.client.prepare_booking_candidates('2026-11-19', '19:01-20:00')
+                self.assertEqual(len(candidates), 2)
+        self.client.session.post.assert_not_called()
+
+    def test_preparation_rejects_missing_identifiers(self):
+        self.rows[0]['stockid'] = None
+        with self.assertRaises(RuntimeError):
+            self.metadata()
+
+    def test_preparation_skips_administratively_unselectable_slots(self):
+        self.rows[0]['status'] = 3
+        self.rows[1]['status'] = 4
+        self.assertEqual(self.metadata(), [])
+
+    def test_preparation_rejects_wrong_target_date(self):
+        self.rows[0]['stock'].update(s_date='2026-11-18', time_no='19:01-20:00', price=0)
+        self.client.session.get.side_effect = [self.availability]
+        with self.assertRaises(RuntimeError):
+            self.client.prepare_booking_candidates('2026-11-19', '19:01-20:00')
+
+    def test_preparation_rejects_conflicting_ids_for_same_court(self):
+        self.rows[1]['sname'] = self.rows[0]['sname']
+        with self.assertRaises(RuntimeError):
+            self.metadata()
+
+    def test_preparation_reads_all_times_once_and_keeps_same_court_at_different_times(self):
+        self.rows[0]['stock'].update(s_date='2026-11-19', time_no='19:01-20:00')
+        self.rows[1]['stock'].update(s_date='2026-11-19', time_no='20:01-21:00')
+        self.rows[1]['sname'] = self.rows[0]['sname']
+        self.client.session.get.side_effect = [self.availability]
+        candidates = self.client.prepare_booking_candidates('2026-11-19')
+        self.assertEqual([court[3] for court in candidates], ['19:01-20:00', '20:01-21:00'])
+        self.assertEqual(self.client.session.get.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

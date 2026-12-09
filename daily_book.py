@@ -1,4 +1,4 @@
-"""每天预约北京时间当天＋2天：首选20:00–21:00，备选从晚到早，不约上午。"""
+"""每天预约北京时间当天＋2天：依次首选20:01和19:01时段，备选从晚到早。"""
 import argparse
 import datetime
 from decimal import Decimal
@@ -14,6 +14,7 @@ from PlayBadminton import YiDongJiaoDa, tz, userInfoRead
 ROOT = Path(__file__).parent
 STATE_FILE = ROOT / '.local' / 'daily-state.json'
 BASE = 'http://202.117.17.144:8080/web'
+PREFERRED_TIMES = ('20:01-21:00', '19:01-20:00')
 
 
 def scheduled_login_options(current):
@@ -36,8 +37,7 @@ def write_state(path=STATE_FILE, **data):
 
 
 def target_matches(court):
-    # 场馆接口也会将 20 点场标为 20:01 开始，仍按首选时段处理。
-    return court[3] in ('20:00-21:00', '20:01-21:00')
+    return court[3] in PREFERRED_TIMES
 
 
 def court_number_priority(court):
@@ -96,27 +96,14 @@ def matching_order(client, date, orders=None):
 
 
 def assert_free_slot(client, court):
+    """只检查本轮库存响应中的场次和价格，不发起二次查询。"""
     snapshots = getattr(client, 'slot_snapshot', None)
     snapshot = snapshots.get((court[-1], court[0])) if isinstance(snapshots, dict) else None
-    if (snapshot and snapshot['venue_id'] == client.platid
-            and 0 <= time.monotonic() - snapshot['received_at'] <= 1):
-        if snapshot['price'] is None or Decimal(str(snapshot['price'])) != 0:
-            raise RuntimeError('场次金额不是 0 元，已停止自动提交。')
-        globalLogger.logger.info('Zero-price check reused current availability response; no duplicate request.')
-        return snapshot['status'] == '1'
-    response = client.session.get(BASE + '/product/findOkArea.html', params={
-        'serviceid': client.platid, 's_date': court[-1],
-    })
-    response.raise_for_status()
-    for row in response.json().get('object') or []:
-        if str(row.get('id')) == court[0]:
-            price = (row.get('stock') or {}).get('price')
-            if price is None or Decimal(str(price)) != 0:
-                raise RuntimeError('场次金额不是 0 元，已停止自动提交。')
-            if str(row.get('status')) != '1':
-                return False
-            return True
-    return False
+    if not snapshot or snapshot.get('venue_id') != client.platid:
+        raise RuntimeError('本轮查询缺少有效场次数据，已停止自动提交。')
+    if snapshot.get('price') is None or Decimal(str(snapshot['price'])) != 0:
+        raise RuntimeError('场次金额不是 0 元，已停止自动提交。')
+    return snapshot.get('status') == '1'
 
 
 def finish_order(client, date, order_id):
@@ -146,30 +133,18 @@ def run(client, cfg, dry_run=False, now=None, sleeper=time.sleep, state_path=STA
     date = (current.astimezone(tz).date() + datetime.timedelta(days=2)).isoformat()
     release = current.replace(hour=8, minute=40, second=0, microsecond=0)
     globalLogger.logger.info('Target date: Beijing today + 2 days = %s', date)
-    prechecked_orders = None
-    prechecked_at = None
+    if not dry_run and state_path.exists():
+        previous = json.loads(state_path.read_text(encoding='utf-8'))
+        if (previous.get('target_date') == date and previous.get('venue_id') == client.platid
+                and previous.get('status') in ('submitting', 'confirmed', 'needs_payment', 'needs_check', 'uncertain', 'already_booked')):
+            globalLogger.logger.warning('Previous order requires confirmation; no duplicate booking.')
+            return 'duplicate_blocked'
     # main validates the scheduled start window before login. After login the
     # query stage is bounded by rounds, even when it crosses 08:42.
     if not dry_run:
-        # 放场前最后 5 秒尝试预检查；超时或分页不完整时仍在提交前正常核对。
-        preparation = release - datetime.timedelta(seconds=5)
-        while now() < preparation:
-            sleeper(max(0, min(1, (preparation - now()).total_seconds())))
-        remaining = (release - now()).total_seconds()
-        if remaining >= 2.5:
-            started = time.monotonic()
-            try:
-                orders = own_orders(client, None, timeout=min(3, remaining - 0.5))
-                if len(orders) < 100:
-                    prechecked_orders = orders
-                    prechecked_at = time.monotonic()
-                    globalLogger.logger.info('Pre-release order check ready: %.3fs', prechecked_at - started)
-            except Exception as error:
-                globalLogger.logger.warning('Order precheck unavailable; will check after release: %s', error_details(error))
         while now() < release:
             sleeper(max(0, min(1, (release - now()).total_seconds())))
     rounds = 1 if dry_run else 10
-    checked_orders = False
     successful_queries = 0
     last_booking_response = None
     occupied_slots = set()
@@ -180,31 +155,13 @@ def run(client, cfg, dry_run=False, now=None, sleeper=time.sleep, state_path=STA
             globalLogger.logger.info('Court query round %s/%s', attempt + 1, rounds)
             client.search_date(date)
             successful_queries += 1
-            if not checked_orders:
-                if prechecked_orders is not None and time.monotonic() - prechecked_at <= 10:
-                    existing = matching_order(client, date, orders=prechecked_orders)
-                    globalLogger.logger.info('Using recent pre-release order check.')
-                else:
-                    existing = matching_order(client, date)
-                if existing:
-                    globalLogger.logger.info('Existing order for venue %s on %s; no duplicate booking.', client.platid, date)
-                    if not dry_run:
-                        write_state(path=state_path, status='already_booked', target_date=date,
-                                    venue_id=client.platid, order_id=existing.get('orderid'))
-                    return 'already_booked'
-                if state_path.exists():
-                    previous = json.loads(state_path.read_text(encoding='utf-8'))
-                    if (previous.get('target_date') == date and previous.get('venue_id') == client.platid
-                            and previous.get('status') in ('submitting', 'confirmed', 'needs_payment', 'needs_check', 'uncertain', 'already_booked')):
-                        globalLogger.logger.warning('Previous order requires confirmation; no duplicate booking.')
-                        return 'duplicate_blocked'
-                checked_orders = True
             available = future_courts(client.allplat.get(date, []), date, now())
             excluded_morning = [c for c in available if int(c[3].split(':')[0]) < 12]
             available = [c for c in available if int(c[3].split(':')[0]) >= 12]
             excluded_occupied = [c for c in available if slot_identity(c) in occupied_slots]
             available = [c for c in available if slot_identity(c) not in occupied_slots]
-            preferred = [c for c in available if target_matches(c)]
+            preferred = sorted([c for c in available if target_matches(c)],
+                               key=lambda c: (PREFERRED_TIMES.index(c[3]), *court_number_priority(c)))
             alternatives = sorted([c for c in available if not target_matches(c)], key=fallback_priority)
             globalLogger.logger.info('Round %s selection: date=%s preferred=%s alternatives=%s slots=%s',
                                      attempt + 1, date, len(preferred), len(alternatives),
@@ -270,7 +227,7 @@ def run(client, cfg, dry_run=False, now=None, sleeper=time.sleep, state_path=STA
             sleeper(delay)
     result = 'no_slot' if successful_queries else 'query_failed'
     write_state(path=state_path, status=result, target_date=date, venue_id=client.platid,
-                time='20:00-21:00', query_rounds=rounds, last_booking_response=last_booking_response)
+                time=PREFERRED_TIMES[0], query_rounds=rounds, last_booking_response=last_booking_response)
     globalLogger.logger.info('Query limit reached (%s rounds): %s', rounds, result)
     return result
 

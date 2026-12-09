@@ -132,6 +132,42 @@ class YiDongJiaoDa(object):
         date = datetime.date.fromisoformat(date).isoformat()
         return self._query_dates([date])
 
+    def prepare_booking_candidates(self, date, time_no=None):
+        """一次读取场次编号，可限定时段；不按空闲状态筛选，不读取价格。"""
+        date = datetime.date.fromisoformat(date).isoformat()
+        response = self.session.get('http://202.117.17.144:8080/web/product/findOkArea.html',
+                                    params={'s_date': date, 'serviceid': self.platid},
+                                    timeout=3, allow_redirects=False)
+        response.raise_for_status()
+        rows = response.json().get('object')
+        if not isinstance(rows, list):
+            raise RuntimeError('接口没有提供场次编号，无法直接预约。')
+        courts = []
+        seen = {}
+        for row in rows:
+            stock = row.get('stock') or {}
+            slot_time = stock.get('time_no')
+            if time_no is not None and slot_time != time_no:
+                continue
+            if not isinstance(slot_time, str) or '-' not in slot_time:
+                raise RuntimeError('场次时段信息不完整，已停止。')
+            if str(stock.get('serviceid')) != self.platid or stock.get('s_date') != date:
+                raise RuntimeError('场次编号的场馆或日期不符，已停止。')
+            # 仅尝试正常场次；管理预留或不可选状态不作为候选。
+            if str(row.get('status')) not in ('1', '2'):
+                continue
+            identifiers = (str(row.get('id')), str(row.get('stockid')))
+            if not all(value.isdecimal() and int(value) > 0 for value in identifiers) or not row.get('sname'):
+                raise RuntimeError('场次编号不完整，已停止。')
+            slot_key = (slot_time, row['sname'])
+            if slot_key in seen:
+                if seen[slot_key] != identifiers:
+                    raise RuntimeError('同一场次返回冲突编号，已停止。')
+                continue
+            seen[slot_key] = identifiers
+            courts.append((identifiers[0], row['sname'], str(row['status']), slot_time, identifiers[1]))
+        return courts
+
     def _query_dates(self, dates):
         base = 'http://202.117.17.144:8080/web'
         self.allplat = {}
