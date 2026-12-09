@@ -1,4 +1,4 @@
-"""提前取号，只预约当天＋2天的18:01–19:00，不尝试其他时段。"""
+"""Shared deployment: prefer 18:01, then later-to-earlier fallbacks; exclude mornings."""
 import argparse
 import datetime
 import json
@@ -6,12 +6,12 @@ import time
 
 import globalLogger
 from campus_login import MFARequired, error_details
-from daily_book import (ROOT, STATE_FILE, court_number_priority, finish_order,
+from daily_book import (ROOT, STATE_FILE, court_number_priority, fallback_priority, finish_order,
                         future_courts, scheduled_login_options, slot_identity, write_state)
 from PlayBadminton import YiDongJiaoDa, tz, userInfoRead
 
 TARGET_TIME = '18:01-19:00'
-MODE = 'direct_18_only'
+MODE = 'direct_18'
 
 
 def run(client, dry_run=False, now=None, sleeper=time.sleep, state_path=STATE_FILE):
@@ -28,14 +28,15 @@ def run(client, dry_run=False, now=None, sleeper=time.sleep, state_path=STATE_FI
                                                'needs_check', 'uncertain', 'already_booked')):
             globalLogger.logger.warning('Local order record prevents duplicate submission.')
             return 'duplicate_blocked'
-    globalLogger.logger.info('Direct booking preparation: date=%s only_time=%s; loading identifiers once.',
+    globalLogger.logger.info('Direct booking preparation: date=%s primary_time=%s; loading primary and fallback identifiers once.',
                              date, TARGET_TIME)
     try:
-        metadata = client.prepare_booking_candidates(date, TARGET_TIME)
+        metadata = client.prepare_booking_candidates(date)
         allowed = [court for court in future_courts(metadata, date, now())
-                   if court[3] == TARGET_TIME]
-        ordered = sorted(allowed, key=court_number_priority)
-        candidates = list({slot_identity(court): court for court in ordered}.values())
+                   if int(court[3].split(':')[0]) >= 12]
+        preferred = sorted([court for court in allowed if court[3] == TARGET_TIME], key=court_number_priority)
+        alternatives = sorted([court for court in allowed if court[3] != TARGET_TIME], key=fallback_priority)
+        candidates = list({slot_identity(court): court for court in preferred + alternatives}.values())
     except Exception as error:
         if not dry_run:
             write_state(path=state_path, status='preparation_failed', **base_state, error=error_details(error))

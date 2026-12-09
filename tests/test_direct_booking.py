@@ -46,7 +46,7 @@ class DirectBookingTests(unittest.TestCase):
         self.client.prepare_booking_candidates.side_effect = prepare
         self.client.book.side_effect = book
         self.assertEqual(self.run_direct(), 'confirmed')
-        self.client.prepare_booking_candidates.assert_called_once_with('2026-12-11', '18:01-19:00')
+        self.client.prepare_booking_candidates.assert_called_once_with('2026-12-11')
         self.client.book.assert_called_once_with(
             False, ['6', 'Court 6', '2', '18:01-19:00', '100', '2026-12-11'], [])
         self.assertLess(events[0][1], events[1][1])
@@ -54,7 +54,7 @@ class DirectBookingTests(unittest.TestCase):
         self.client.search_date.assert_not_called()
         self.client.session.get.assert_not_called()
         state = json.loads(self.state.read_text(encoding='utf-8'))
-        self.assertEqual(state['booking_mode'], 'direct_18_only')
+        self.assertEqual(state['booking_mode'], 'direct_18')
         self.assertEqual(state['time'], '18:01-19:00')
 
     @patch('direct_book.finish_order', return_value='confirmed')
@@ -94,27 +94,34 @@ class DirectBookingTests(unittest.TestCase):
         self.assertEqual(self.run_direct(), 'no_target_slot')
         self.client.book.assert_not_called()
 
-    def test_other_times_are_never_booked_after_18_courts_fail(self):
+    @patch('direct_book.finish_order', return_value='confirmed')
+    def test_other_times_are_tried_after_all_preferred_courts_fail(self, _):
         self.client.prepare_booking_candidates.return_value = [
             ('19', 'Court 6', '1', '19:01-20:00', '19'),
             ('20', 'Court 6', '1', '20:01-21:00', '20'),
             ('18a', 'Court 6', '2', '18:01-19:00', '18'),
             ('18b', 'Court 4', '2', '18:01-19:00', '18'),
             ('14', 'Court 6', '1', '14:00-15:00', '14'),
+            ('9', 'Court 6', '1', '09:00-10:00', '9'),
         ]
-        self.client.book.return_value = (0, 'null', 'null')
-        self.assertEqual(self.run_direct(), 'not_booked')
+        self.client.book.side_effect = [(0, 'null', 'null'), (0, 'null', 'null'), (1, 'order', '20')]
+        self.assertEqual(self.run_direct(), 'confirmed')
         self.assertEqual([(call.args[1][1], call.args[1][3]) for call in self.client.book.call_args_list],
-                         [('Court 6', '18:01-19:00'), ('Court 4', '18:01-19:00')])
+                         [('Court 6', '18:01-19:00'), ('Court 4', '18:01-19:00'), ('Court 6', '20:01-21:00')])
         self.client.search_date.assert_not_called()
+        state = json.loads(self.state.read_text(encoding='utf-8'))
+        self.assertTrue(state['fallback'])
+        self.assertEqual(state['time'], '20:01-21:00')
 
-    def test_without_18_metadata_no_other_time_is_submitted(self):
+    @patch('direct_book.finish_order', return_value='confirmed')
+    def test_without_preferred_metadata_fallback_is_submitted(self, _):
         self.client.prepare_booking_candidates.return_value = [
             ('19', 'Court 6', '1', '19:01-20:00', '19'),
             ('20', 'Court 6', '1', '20:01-21:00', '20'),
         ]
-        self.assertEqual(self.run_direct(), 'no_target_slot')
-        self.client.book.assert_not_called()
+        self.assertEqual(self.run_direct(), 'confirmed')
+        self.client.book.assert_called_once_with(
+            False, ['20', 'Court 6', '1', '20:01-21:00', '20', '2026-12-11'], [])
 
     def test_failed_preparation_stops_without_submitting(self):
         self.client.prepare_booking_candidates.side_effect = requests.Timeout()
